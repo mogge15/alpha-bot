@@ -2,7 +2,7 @@ name: Alpha Feed & Paper Trader
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "4,19,34,49 * * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -20,7 +20,8 @@ permissions:
 
 jobs:
   run-bot:
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
