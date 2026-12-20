@@ -1,1 +1,32 @@
-[]
+[
+  {
+    "side": "BUY",
+    "ticker": "FIS",
+    "source": "cramer",
+    "mention_units": 1.0,
+    "insider_tier": "HIGH",
+    "confluence": false,
+    "reason": "Quiver Cramer Tracker (2026-12-20): FIS | Sell on a Pop | Dec. 14, 2026 | 5.17%",
+    "queued_at": "2026-12-20T16:18:56.086906+00:00"
+  },
+  {
+    "side": "BUY",
+    "ticker": "S",
+    "source": "cramer",
+    "mention_units": 1.0,
+    "insider_tier": "HIGH",
+    "confluence": false,
+    "reason": "Quiver Cramer Tracker (2026-12-20): S | Sell | Dec. 14, 2026 | 12.13%",
+    "queued_at": "2026-12-20T16:18:56.878776+00:00"
+  },
+  {
+    "side": "BUY",
+    "ticker": "GNRC",
+    "source": "cramer",
+    "mention_units": 1.0,
+    "insider_tier": "HIGH",
+    "confluence": false,
+    "reason": "Quiver Cramer Tracker (2026-12-20): GNRC | Trim | Dec. 9, 2026 | 4.88%",
+    "queued_at": "2026-12-20T16:18:57.611180+00:00"
+  }
+]
