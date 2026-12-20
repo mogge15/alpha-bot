@@ -17,9 +17,11 @@ jobs:
   run-bot:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          ref: main
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -45,7 +47,4 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add seen_items.json
-          git diff --staged --quiet || (git commit -m "Update seen items" && git push)
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add seen_items.json
-          git diff --staged --quiet || (git commit -m "Update seen items" && git push)
+          git diff --staged --quiet || (git commit -m "Update seen items" && git pull --rebase && git push)
