@@ -2,11 +2,11 @@ name: Alpha Feed & Paper Trader
 
 on:
   schedule:
-    - cron: "*/15 * * * *"   # Runs every 15 minutes, 24/7
-  workflow_dispatch:         # Lets you click "Run workflow" manually to test
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
     inputs:
-      init_portfolio:
-        description: "Set to true ONLY once to buy the 7 starter stocks ($17K)"
+      test_notification:
+        description: "Set to true to send a test ping + Alpaca balance to your phone"
         required: false
         default: "false"
 
@@ -34,8 +34,8 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
         run: |
-          if [ "${{ github.event.inputs.init_portfolio }}" = "true" ]; then
-            python bot.py --init
+          if [ "${{ github.event.inputs.test_notification }}" = "true" ]; then
+            python bot.py --test
           else
             python bot.py
           fi
@@ -43,6 +43,9 @@ jobs:
       - name: Save seen items
         run: |
           git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add seen_items.json
+          git diff --staged --quiet || (git commit -m "Update seen items" && git push)
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add seen_items.json
           git diff --staged --quiet || (git commit -m "Update seen items" && git push)
