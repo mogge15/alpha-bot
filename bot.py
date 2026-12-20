@@ -32,8 +32,11 @@ SEEN_FILE = "seen_items.json"
 PENDING_FILE = "pending_orders.json"
 STATE_FILE = "state.json"
 
-GEMINI_MODEL = "gemini-3.5-flash-lite"  # Free tier (500 reqs/day in AI Studio)
-MAX_AGE_HOURS = 24                      # Ignore stale articles/filings older than 24h
+GEMINI_MODEL = "gemini-3.5-flash-lite"  # Free tier (no billing needed)
+MAX_AGE_HOURS = 24                      # Ignore stale CNBC/SEC items older than 24h
+QUIVER_INTERVAL_HOURS = 6               # Check Quiver backup every 6 hours
+QUIVER_MAX_AGE_DAYS = 7                 # Allow Quiver's 2-4 day reporting lag
+QUIVER_DEDUP_DAYS = 5                   # Skip Quiver if CNBC already logged the ticker recently
 MENTION_WINDOW_DAYS = 90                # Quarterly rolling window for Cramer bearish mentions
 CONFLUENCE_DAYS = 30                    # Window to pair Cramer hate + Insider buy
 MIN_CRAMER_MARKET_CAP = 10_000_000_000  # $10B+ large-cap filter for Cramer calls only
@@ -57,6 +60,7 @@ CRAMER_FEEDS = [
     "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=15838459",
     "https://news.google.com/rss/search?q=%22Jim+Cramer%22+site:cnbc.com+when:1d&hl=en-US&gl=US&ceid=US:en",
 ]
+QUIVER_CRAMER_URL = "https://www.quiverquant.com/cramertracker/"
 SEC_FORM4_ATOM = "https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=4&company=&dateb=&owner=only&count=40&output=atom"
 SEC_13D_ATOM = "https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=SCHEDULE%2013D&count=40&output=atom"
 
@@ -71,7 +75,9 @@ PRIORITY_INSIDERS = [
     "corvex", "keith meister", "meister keith",
 ]
 
-WEB_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; AlphaBot/4.0)"}
+WEB_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+}
 SEC_HEADERS = {"User-Agent": SEC_USER_AGENT}
 
 # --- CLIENTS ---
@@ -126,7 +132,6 @@ def get_spy_price() -> float | None:
 
 
 def get_market_cap(ticker: str) -> float | None:
-    """Fetches market cap via yfinance for the $10B+ Cramer large-cap filter."""
     try:
         t = yf.Ticker(ticker)
         mcap = t.fast_info.get("market_cap")
@@ -152,7 +157,6 @@ def market_is_open() -> bool:
 
 
 def log_closed_trade(state: dict, ticker: str, return_pct: float, reason: str):
-    """Logs every closed trade so live Quarter-Kelly unlocks once 20 trades are recorded."""
     history = state.setdefault("trade_history", [])
     history.append(round(return_pct, 4))
     state["trade_history"] = history[-200:]
@@ -168,7 +172,6 @@ def log_closed_trade(state: dict, ticker: str, return_pct: float, reason: str):
 
 
 def sync_tracked_positions(state: dict):
-    """Detects any manual closes in Alpaca so they also count toward the 20-trade Kelly log."""
     current = {p.symbol: float(p.unrealized_plpc) for p in trading.get_all_positions()}
     prev = state.get("open_positions_plpc", {})
     for sym, last_plpc in prev.items():
@@ -184,7 +187,6 @@ def prune_signals(signal_map: dict, days: int) -> dict:
 
 
 def record_cramer_mention(state: dict, ticker: str, severity: int) -> float:
-    """Adds bearish conviction units over a rolling 90-day window (Autopilot-style)."""
     ticker = ticker.upper().strip()
     now_iso = datetime.now(timezone.utc).isoformat()
     cutoff = (datetime.now(timezone.utc) - timedelta(days=MENTION_WINDOW_DAYS)).isoformat()
@@ -200,6 +202,12 @@ def get_cramer_units(state: dict, ticker: str) -> float:
     cutoff = (datetime.now(timezone.utc) - timedelta(days=MENTION_WINDOW_DAYS)).isoformat()
     entries = [m for m in state.get("cramer_mentions", {}).get(ticker.upper(), []) if m.get("ts", "") >= cutoff]
     return sum(m["units"] for m in entries)
+
+
+def had_recent_cramer_mention(state: dict, ticker: str, days: int) -> bool:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    entries = state.get("cramer_mentions", {}).get(ticker.upper(), [])
+    return any(m.get("ts", "") >= cutoff for m in entries)
 
 
 def record_and_check_confluence(state: dict, ticker: str, source: str) -> bool:
@@ -242,7 +250,6 @@ def get_annualized_volatility(ticker: str) -> float:
 
 
 def compute_empirical_kelly(state: dict) -> tuple[float | None, int, float, float]:
-    """Returns (quarter_kelly, n_trades, win_rate, payoff_ratio) ONLY once >= 20 trades are logged."""
     history = state.get("trade_history", [])
     n = len(history)
     if n < KELLY_MIN_TRADES:
@@ -268,11 +275,6 @@ def compute_target_weight(
     insider_tier: str = "HIGH",
     confluence: bool = False,
 ) -> tuple[float, str]:
-    """
-    Phase 1 (<20 logged trades): Autopilot Mention-Count (or Insider tier) x Confluence x Inv-Vol x Drawdown Throttle.
-    Phase 2 (>=20 logged trades): Live Empirical Quarter-Kelly x Conviction x Confluence x Inv-Vol x Drawdown Throttle.
-    No hard max position cap — naturally bounded by math + available cash.
-    """
     qk, n_trades, p_emp, b_emp = compute_empirical_kelly(state)
     conf_mult = CONFLUENCE_MULT if confluence else 1.0
 
@@ -447,7 +449,7 @@ def flush_pending_orders(pending: list, state: dict):
     notify("Queued Orders Executed at Open", "\n".join(results))
 
 
-# --- GEMINI HELPER ---
+# --- GEMINI HELPER (100% FREE TIER, NO SEARCH GROUNDING) ---
 def ask_gemini_json(prompt: str) -> dict:
     try:
         resp = ai.models.generate_content(model=GEMINI_MODEL, contents=prompt)
@@ -459,7 +461,43 @@ def ask_gemini_json(prompt: str) -> dict:
         return {}
 
 
-# --- 1. CRAMER LONG-ONLY ($10B+ LARGE-CAP FILTER + 90D MENTIONS) ---
+def process_cramer_signals(signals: list, source_url: str, label_prefix: str, pending: list, state: dict):
+    for sig in signals:
+        action = sig.get("action", "")
+        ticker = (sig.get("ticker") or "").upper().strip()
+        severity = int(sig.get("severity", 0) or 0)
+        reason = sig.get("reason", "")
+        url = sig.get("url") or source_url
+        if not ticker or len(ticker) > 5 or not ticker.isalpha():
+            continue
+
+        if action == "BUY" and severity in SEVERITY_UNITS:
+            mcap = get_market_cap(ticker)
+            if mcap is None or mcap < MIN_CRAMER_MARKET_CAP:
+                mcap_b = f"${mcap/1e9:.1f}B" if mcap else "unknown"
+                print(f"Skipped {label_prefix} {ticker}: market cap {mcap_b} < $10B large-cap filter.")
+                continue
+
+            units = record_cramer_mention(state, ticker, severity)
+            confluence = record_and_check_confluence(state, ticker, "cramer")
+            tag = " [CONFLUENCE 1.5x]" if confluence else f" ({severity}/5 | {units:.1f}u)"
+            status = submit_or_queue(
+                pending, state, "BUY", ticker,
+                source="cramer", mention_units=units, confluence=confluence, reason=reason,
+            )
+            notify(
+                f"{label_prefix}{tag}: {ticker}",
+                f"{reason} (Cap: ${mcap/1e9:.1f}B)\n{status}\n{url}",
+            )
+        elif action == "TRIM":
+            status = submit_or_queue(pending, state, "TRIM", ticker, reason=reason)
+            notify(f"{label_prefix} Warming Up — Trim {ticker}", f"{reason}\n{status}\n{url}")
+        elif action == "EXIT":
+            status = submit_or_queue(pending, state, "EXIT", ticker, reason=reason)
+            notify(f"{label_prefix} Bullish Flip — Exit {ticker}", f"{reason}\n{status}\n{url}")
+
+
+# --- 1A. CRAMER CNBC / GOOGLE NEWS RSS ---
 def fetch_article_text(url: str) -> str:
     try:
         resp = requests.get(url, headers=WEB_HEADERS, timeout=12, allow_redirects=True)
@@ -514,38 +552,114 @@ Return ONLY valid JSON:
 If none apply, return {{"signals": []}}."""
 
             data = ask_gemini_json(prompt)
-            for sig in data.get("signals", []):
-                action = sig.get("action", "")
-                ticker = (sig.get("ticker") or "").upper().strip()
-                severity = int(sig.get("severity", 0) or 0)
-                reason = sig.get("reason", "")
-                if not ticker or len(ticker) > 5 or not ticker.isalpha():
-                    continue
+            process_cramer_signals(data.get("signals", []), uid, "Inverse Cramer", pending, state)
 
-                if action == "BUY" and severity in SEVERITY_UNITS:
-                    mcap = get_market_cap(ticker)
-                    if mcap is None or mcap < MIN_CRAMER_MARKET_CAP:
-                        mcap_b = f"${mcap/1e9:.1f}B" if mcap else "unknown"
-                        print(f"Skipped Cramer {ticker}: market cap {mcap_b} < $10B large-cap filter.")
+
+# --- 1B. QUIVER QUANTITATIVE CRAMER TRACKER BACKUP (EVERY 6 HOURS) ---
+def parse_quiver_date(text: str) -> datetime | None:
+    text = text.strip()
+    for fmt in ("%Y-%m-%d", "%b %d, %Y", "%B %d, %Y", "%m/%d/%Y", "%m/%d/%y"):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def scrape_quiver_rows() -> list[dict]:
+    """Best-effort HTML table parser for Quiver's free Cramer Tracker page."""
+    try:
+        resp = requests.get(QUIVER_CRAMER_URL, headers=WEB_HEADERS, timeout=15)
+        if resp.status_code != 200:
+            print(f"Quiver fetch skipped (HTTP {resp.status_code}).")
+            return []
+        soup = BeautifulSoup(resp.text, "html.parser")
+        rows = []
+        for tr in soup.select("table tr"):
+            cells = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+            if len(cells) < 3:
+                continue
+            row_text = " | ".join(cells)
+            ticker, dt, sentiment = "", None, ""
+            for c in cells:
+                clean = c.strip()
+                if not dt:
+                    dt = parse_quiver_date(clean)
+                    if dt:
                         continue
+                low = clean.lower()
+                if any(k in low for k in ("sell", "bearish", "avoid", "negative", "trim", "short")):
+                    sentiment = "BEARISH"
+                elif any(k in low for k in ("buy", "bullish", "positive")):
+                    sentiment = "BULLISH"
+                if not ticker:
+                    m = re.match(r"^\$?([A-Z]{1,5})\b", clean)
+                    if m and m.group(1) not in {"BUY", "SELL", "HOLD", "CALL", "PUT", "DATE", "USD"}:
+                        ticker = m.group(1)
+            if ticker and sentiment:
+                rows.append({
+                    "ticker": ticker,
+                    "date": dt,
+                    "sentiment": sentiment,
+                    "raw": row_text[:140],
+                })
+        return rows[:40]
+    except Exception as e:
+        print(f"Quiver scrape skipped: {e}")
+        return []
 
-                    units = record_cramer_mention(state, ticker, severity)
-                    confluence = record_and_check_confluence(state, ticker, "cramer")
-                    tag = " [CONFLUENCE 1.5x]" if confluence else f" ({severity}/5 | {units:.1f}u)"
-                    status = submit_or_queue(
-                        pending, state, "BUY", ticker,
-                        source="cramer", mention_units=units, confluence=confluence, reason=reason,
-                    )
-                    notify(
-                        f"Inverse Cramer{tag}: {ticker}",
-                        f"{reason} (Cap: ${mcap/1e9:.1f}B)\n{status}\n{uid}",
-                    )
-                elif action == "TRIM":
-                    status = submit_or_queue(pending, state, "TRIM", ticker, reason=reason)
-                    notify(f"Cramer Warming Up — Trim {ticker}", f"{reason}\n{status}\n{uid}")
-                elif action == "EXIT":
-                    status = submit_or_queue(pending, state, "EXIT", ticker, reason=reason)
-                    notify(f"Cramer Bullish Flip — Exit {ticker}", f"{reason}\n{status}\n{uid}")
+
+def check_quiver_cramer(seen: list, pending: list, state: dict):
+    now = datetime.now(timezone.utc)
+    last_iso = state.get("last_quiver_check")
+    if last_iso:
+        try:
+            elapsed_hrs = (now - datetime.fromisoformat(last_iso)).total_seconds() / 3600
+            if elapsed_hrs < QUIVER_INTERVAL_HOURS:
+                return
+        except Exception:
+            pass
+    state["last_quiver_check"] = now.isoformat()
+
+    rows = scrape_quiver_rows()
+    if not rows:
+        return
+
+    _, _, positions = get_portfolio_state()
+    cutoff = now - timedelta(days=QUIVER_MAX_AGE_DAYS)
+    signals = []
+
+    for r in rows:
+        dt = r["date"]
+        if dt and dt < cutoff:
+            continue
+        date_key = dt.strftime("%Y-%m-%d") if dt else now.strftime("%Y-%m-%d")
+        uid = f"quiver:{date_key}:{r['ticker']}:{r['sentiment']}"
+        if uid in seen:
+            continue
+        seen.append(uid)
+
+        if r["sentiment"] == "BEARISH":
+            if had_recent_cramer_mention(state, r["ticker"], QUIVER_DEDUP_DAYS):
+                continue
+            signals.append({
+                "action": "BUY",
+                "ticker": r["ticker"],
+                "severity": 3,
+                "reason": f"Quiver Cramer Tracker ({date_key}): {r['raw']}",
+                "url": QUIVER_CRAMER_URL,
+            })
+        elif r["sentiment"] == "BULLISH" and r["ticker"] in positions:
+            signals.append({
+                "action": "EXIT",
+                "ticker": r["ticker"],
+                "severity": 0,
+                "reason": f"Quiver Cramer Tracker bullish flip ({date_key}): {r['raw']}",
+                "url": QUIVER_CRAMER_URL,
+            })
+
+    if signals:
+        process_cramer_signals(signals, QUIVER_CRAMER_URL, "Quiver Cramer", pending, state)
 
 
 # --- 2. RAW SEC FORM 4 XML (ANY MARKET CAP FOR THIEL / $10M+ INSIDERS) ---
@@ -787,14 +901,15 @@ if __name__ == "__main__":
         spy = get_spy_price()
         spy_vol = get_annualized_volatility("SPY")
         aapl_cap = get_market_cap("AAPL")
+        q_rows = len(scrape_quiver_rows())
         n_logged = len(state.get("trade_history", []))
         spy_str = f"${spy:.2f}" if spy else "N/A"
         cap_str = f"${aapl_cap/1e12:.2f}T" if aapl_cap else "N/A"
         notify(
-            "Alpha Bot v4 Test OK",
+            "Alpha Bot v4.2 Test OK",
             f"Equity: ${equity:,.0f} | Cash: ${cash:,.0f} | Positions: {len(positions)}\n"
-            f"SPY: {spy_str} ({spy_vol*100:.0f}% vol) | Cap check AAPL: {cap_str}\n"
-            f"Kelly: {n_logged}/{KELLY_MIN_TRADES} trades | Market Open: {market_is_open()} | Queued: {len(pending)}",
+            f"SPY: {spy_str} ({spy_vol*100:.0f}% vol) | Cap AAPL: {cap_str}\n"
+            f"Quiver rows: {q_rows} | Kelly: {n_logged}/{KELLY_MIN_TRADES} | Queued: {len(pending)}",
         )
         sys.exit(0)
 
@@ -808,6 +923,10 @@ if __name__ == "__main__":
         for feed_url in CRAMER_FEEDS:
             for e in feedparser.parse(feed_url).entries:
                 seen.append(e.get("link") or e.get("id"))
+        for r in scrape_quiver_rows():
+            dt = r["date"]
+            date_key = dt.strftime("%Y-%m-%d") if dt else datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            seen.append(f"quiver:{date_key}:{r['ticker']}:{r['sentiment']}")
         for sec_url in (SEC_FORM4_ATOM, SEC_13D_ATOM):
             r = requests.get(sec_url, headers=SEC_HEADERS, timeout=15)
             for e in feedparser.parse(r.text).entries:
@@ -816,11 +935,12 @@ if __name__ == "__main__":
         send_weekly_digest(state, force=False)
         save_json(SEEN_FILE, seen[-1000:])
         save_json(STATE_FILE, state)
-        notify("Alpha Bot v4 Online", "Large-Cap ($10B+) + 90d Mentions + Auto-Kelly (20+ trades) + No Cap.")
+        notify("Alpha Bot v4.2 Online", "100% Free: CNBC + Quiver Backup + Form 4/13D + $10B Filter + Auto-Kelly.")
     else:
         sync_tracked_positions(state)
         flush_pending_orders(pending, state)
         check_cramer(seen, pending, state)
+        check_quiver_cramer(seen, pending, state)
         check_sec_form4(seen, pending, state)
         check_sec_13d(seen, pending, state)
         send_weekly_digest(state, force=False)
