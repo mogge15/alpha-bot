@@ -1,0 +1,12 @@
+{
+  "open_positions_plpc": {},
+  "benchmark": {
+    "start_date": "2026-12-20",
+    "start_equity": 50000.0,
+    "spy_start_price": 727.18,
+    "last_week_equity": 50000.0,
+    "last_week_spy": 727.18,
+    "last_digest_week": ""
+  },
+  "peak_equity": 50000.0
+}
