@@ -5,10 +5,15 @@ on:
     - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
-      test_notification:
-        description: "Set to true to send a test ping + Alpaca balance to your phone"
-        required: false
-        default: "false"
+      mode:
+        description: "Run mode: normal, test, or digest"
+        required: true
+        default: "normal"
+        type: choice
+        options:
+          - normal
+          - test
+          - digest
 
 permissions:
   contents: write
@@ -36,15 +41,19 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
         run: |
-          if [ "${{ github.event.inputs.test_notification }}" = "true" ]; then
+          if [ "${{ github.event.inputs.mode }}" = "test" ]; then
             python bot.py --test
+          elif [ "${{ github.event.inputs.mode }}" = "digest" ]; then
+            python bot.py --digest
           else
             python bot.py
           fi
 
-      - name: Save seen items
+      - name: Save bot state
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add seen_items.json
-          git diff --staged --quiet || (git commit -m "Update seen items" && git pull --rebase && git push)
+          for f in seen_items.json pending_orders.json state.json; do
+            [ -f "$f" ] && git add "$f"
+          done
+          git diff --staged --quiet || (git commit -m "Update bot state" && git pull --rebase && git push)
